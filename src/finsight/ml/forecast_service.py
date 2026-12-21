@@ -6,6 +6,7 @@ from the Postgres document_chunks table; Prophet fits a model per ticker.
 
 from __future__ import annotations
 
+import asyncio
 import time
 from datetime import date
 from typing import Any
@@ -32,6 +33,7 @@ _FALLBACK_REVENUES: dict[str, list[dict[str, Any]]] = {
         {"ds": "2022-09-30", "y": 394.3},
         {"ds": "2023-09-30", "y": 383.3},
         {"ds": "2024-09-30", "y": 391.0},
+        {"ds": "2025-09-30", "y": 416.2},
     ],
     "MSFT": [
         {"ds": "2021-06-30", "y": 168.1},
@@ -82,13 +84,21 @@ def _run_prophet(data: list[dict[str, Any]], periods: int) -> list[dict[str, Any
         df["ds"] = pd.to_datetime(df["ds"])
         df["y"] = df["y"].astype(float)
 
-        model = Prophet(yearly_seasonality=True, weekly_seasonality=False, daily_seasonality=False)
+        # Inputs are one point per year: there is no intra-year signal to fit, so
+        # yearly seasonality must be off (it previously made the fit meaningless).
+        model = Prophet(yearly_seasonality=False, weekly_seasonality=False, daily_seasonality=False)
         model.fit(df)
 
-        future = model.make_future_dataframe(periods=periods, freq="YE")
+        # Step whole years from the last fiscal year-end. make_future_dataframe(freq="YE")
+        # used calendar year-ends, so for a September fiscal year the first "next year"
+        # landed only three months after the last data point.
+        last = df["ds"].max()
+        future = pd.DataFrame(
+            {"ds": [last + pd.DateOffset(years=i) for i in range(1, periods + 1)]}
+        )
         forecast_df = model.predict(future)
 
-        tail = forecast_df.tail(periods)[["ds", "yhat", "yhat_lower", "yhat_upper"]]
+        tail = forecast_df[["ds", "yhat", "yhat_lower", "yhat_upper"]]
         records: list[dict[str, Any]] = tail.to_dict(orient="records")
         return records
     except Exception as exc:
@@ -107,11 +117,12 @@ def create_forecast_app() -> FastAPI:
     @app.post("/forecast", response_model=ForecastResponse)
     async def forecast(req: ForecastRequest) -> ForecastResponse:
         data = _get_historical(req.ticker)
-        if not data:
+        if len(data) < 2:
             raise HTTPException(status_code=404, detail=f"No historical data for {req.ticker}")
 
         start = time.perf_counter()
-        raw_forecast = _run_prophet(data, req.periods)
+        # Prophet fitting is CPU-bound (Stan); keep the event loop free.
+        raw_forecast = await asyncio.to_thread(_run_prophet, data, req.periods)
         elapsed = time.perf_counter() - start
         _forecast_latency.observe(elapsed)
 

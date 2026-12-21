@@ -6,10 +6,11 @@ from typing import Any
 
 import structlog
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from finsight.agents.state import GraphState
+from finsight.agents.tickers import extract_tickers
 from finsight.config import Settings
+from finsight.db import get_engine
 from finsight.llm.router import LLMRouter, TaskComplexity
 
 logger = structlog.get_logger()
@@ -34,14 +35,14 @@ _FINANCIAL_QUERY = """
 
 async def analyst_node(state: GraphState, settings: Settings) -> dict[str, Any]:
     """LangGraph node: query structured financials and produce ratio analysis."""
-    tickers = _extract_tickers(state.question)
+    tickers = extract_tickers(state.question)
     if not tickers:
         logger.debug("analyst.no_tickers_found")
-        return {"ml_outputs": {**state.ml_outputs, "analyst": None}}
+        return {"ml_outputs": {"analyst": None}}
 
     rows = await _query_financials(settings, tickers)
     if not rows:
-        return {"ml_outputs": {**state.ml_outputs, "analyst": None}}
+        return {"ml_outputs": {"analyst": None}}
 
     context = "\n\n".join(
         f"[{r['ticker']} {r['form_type']} {r['filing_date']}]\n{r['text'][:500]}" for r in rows
@@ -57,25 +58,14 @@ async def analyst_node(state: GraphState, settings: Settings) -> dict[str, Any]:
     analysis = await client.generate(prompt, system=_ANALYST_SYSTEM)
 
     logger.info("analyst.done", tickers=tickers, rows=len(rows))
-    return {"ml_outputs": {**state.ml_outputs, "analyst": analysis}}
-
-
-def _extract_tickers(question: str) -> list[str]:
-    """Naive ticker extraction — looks for uppercase 1-5 letter words."""
-    import re
-
-    known = {"META", "GOOGL", "AAPL", "MSFT", "AMZN", "NVDA", "TSLA", "JPM", "V", "WMT", "GOOG"}
-    found = re.findall(r"\b([A-Z]{1,5})\b", question)
-    return [t for t in found if t in known]
+    return {"ml_outputs": {"analyst": analysis}}
 
 
 async def _query_financials(settings: Settings, tickers: list[str]) -> list[dict[str, Any]]:
-    engine = create_async_engine(settings.postgres_dsn, echo=False)
     try:
-        async with AsyncSession(engine) as session:
-            result = await session.execute(text(_FINANCIAL_QUERY), {"tickers": tickers})
-            rows = result.mappings().all()
-            return [dict(r) for r in rows]
+        async with get_engine(settings.postgres_dsn).connect() as conn:
+            result = await conn.execute(text(_FINANCIAL_QUERY), {"tickers": tickers})
+            return [dict(r) for r in result.mappings().all()]
     except Exception as exc:
         logger.warning("analyst.db_error", error=str(exc))
         return []

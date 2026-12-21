@@ -77,4 +77,4 @@ retrieval_latency_seconds = Histogram(
 # ── Build info ────────────────────────────────────────────────────────────────
 
 build_info = Info("finsight_build", "Build metadata")
-build_info.info({"version": "0.1.0", "python": "3.11"})
+build_info.info({"version": "0.2.0", "python": "3.11"})

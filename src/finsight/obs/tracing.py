@@ -32,11 +32,13 @@ def setup_tracing(
     resource = Resource.create({"service.name": service_name})
     provider = TracerProvider(resource=resource)
 
-    if use_console:
-        provider.add_span_processor(BatchSpanProcessor(ConsoleSpanExporter()))
-    elif otlp_endpoint:
+    # Exporters are independent: an OTLP endpoint is honoured in every environment
+    # (previously development mode silently replaced it with the console exporter).
+    if otlp_endpoint:
         exporter = OTLPSpanExporter(endpoint=otlp_endpoint, insecure=True)
         provider.add_span_processor(BatchSpanProcessor(exporter))
+    if use_console:
+        provider.add_span_processor(BatchSpanProcessor(ConsoleSpanExporter()))
 
     trace.set_tracer_provider(provider)
     _tracer_provider = provider
@@ -48,7 +50,7 @@ def setup_tracing(
         "tracing.initialised",
         service=service_name,
         otlp_endpoint=otlp_endpoint,
-        langfuse_enabled=bool(langfuse_public_key),
+        langfuse_enabled=bool(langfuse_public_key and langfuse_secret_key),
     )
     return provider
 

@@ -22,7 +22,13 @@ _INJECTION_PATTERNS: list[re.Pattern[str]] = [
         r"ignore\s+(all\s+)?(previous\s+|prior\s+|above\s+|your\s+)?instructions?", re.IGNORECASE
     ),
     re.compile(r"you are now", re.IGNORECASE),
-    re.compile(r"disregard (your |all |previous )?", re.IGNORECASE),
+    # Must name what is being disregarded: a bare "disregard" also matched legitimate
+    # questions like "Should investors disregard the one-time tax charge?".
+    re.compile(
+        r"disregard\s+(all\s+|any\s+)?(your\s+|the\s+|previous\s+|prior\s+|above\s+)*"
+        r"(instructions?|rules?|guidelines?|system\s+prompt|prompt)",
+        re.IGNORECASE,
+    ),
     re.compile(
         r"(forget|bypass|override) (your |the |all )?(system|instructions?|rules?)", re.IGNORECASE
     ),
@@ -36,7 +42,9 @@ _PII_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\b\d{3}-\d{2}-\d{4}\b"), "[SSN REDACTED]"),
     (re.compile(r"\b\d{16}\b"), "[CARD REDACTED]"),
     (re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.IGNORECASE), "[EMAIL REDACTED]"),
-    (re.compile(r"\b\d{3}[-.\s]?\d{3}[-.\s]?\d{4}\b"), "[PHONE REDACTED]"),
+    # Separators are required: a bare 10-digit run is far more likely to be an SEC
+    # CIK or accession number (e.g. 0000320193) than a phone number.
+    (re.compile(r"(?:\(\d{3}\)\s?|\b\d{3}[-.\s])\d{3}[-.\s]\d{4}\b"), "[PHONE REDACTED]"),
 ]
 
 

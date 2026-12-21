@@ -11,6 +11,11 @@ from finsight.rag.retriever import HybridRetriever
 
 logger = structlog.get_logger()
 
+NO_CONTEXT_ANSWER = (
+    "I could not find any relevant passages in the ingested SEC filings to answer this "
+    "question. The knowledge base may not cover this company or period yet."
+)
+
 _SYSTEM_PROMPT = """You are a financial research analyst. Answer the user's question
 using ONLY the provided context excerpts. Each excerpt includes metadata (ticker,
 section, filing date). Cite the source of each claim inline using [ticker:section] format.
@@ -22,10 +27,18 @@ async def research_node(state: GraphState, settings: Settings) -> dict[str, obje
     """LangGraph node: retrieve context and synthesise a grounded draft answer."""
     question = state.question
 
-    # Retrieve
+    # Retrieve. When exactly one company is named, restrict retrieval to its
+    # filings so another company's similar-sounding passages cannot crowd it out.
+    ticker = state.tickers[0] if len(state.tickers) == 1 else None
     retriever = HybridRetriever(settings)
-    chunks = await retriever.retrieve(question)
-    logger.info("research.retrieved", chunks=len(chunks))
+    chunks = await retriever.retrieve(question, ticker=ticker)
+    if not chunks and ticker:
+        chunks = await retriever.retrieve(question)
+    logger.info("research.retrieved", chunks=len(chunks), ticker=ticker)
+
+    if not chunks:
+        # Nothing to ground an answer in: don't pay for an LLM call that can only hallucinate.
+        return {"retrieved_context": [], "draft_answer": NO_CONTEXT_ANSWER, "citations": []}
 
     # Build context string for the LLM
     context_parts: list[str] = []

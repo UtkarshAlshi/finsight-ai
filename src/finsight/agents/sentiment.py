@@ -1,63 +1,44 @@
-"""Sentiment agent: calls FinBERT ML service for earnings call sentiment."""
+"""Sentiment agent: calls the FinBERT ML service on retrieved filing excerpts."""
 
 from __future__ import annotations
 
 from typing import Any
 
-import aiohttp
 import structlog
-from tenacity import AsyncRetrying, retry_if_exception_type, stop_after_attempt, wait_exponential
 
+from finsight.agents.ml_client import SENTIMENT_PATH, post_ml
 from finsight.agents.state import GraphState
 from finsight.config import Settings
-from finsight.errors import MLServiceError
 
 logger = structlog.get_logger()
 
 
 async def sentiment_node(state: GraphState, settings: Settings) -> dict[str, Any]:
-    """LangGraph node: run FinBERT sentiment on retrieved context snippets."""
+    """LangGraph node: run FinBERT sentiment on retrieved context snippets.
+
+    Must run *after* the research node — it scores the retrieved excerpts.
+    """
     snippets = [
         chunk.get("text", "")[:512] for chunk in state.retrieved_context[:5] if chunk.get("text")
     ]
     if not snippets:
-        return {"ml_outputs": {**state.ml_outputs, "sentiment": None}}
+        return {"ml_outputs": {"sentiment": None}}
 
-    scores = await _call_sentiment_service(snippets)
+    scores = await _call_sentiment_service(settings, snippets)
+    if not scores:
+        return {"ml_outputs": {"sentiment": None}}
+
     aggregate = _aggregate_scores(scores)
-
     logger.info("sentiment.done", snippets=len(snippets), aggregate=aggregate)
-    return {
-        "ml_outputs": {**state.ml_outputs, "sentiment": {"scores": scores, "aggregate": aggregate}}
-    }
+    return {"ml_outputs": {"sentiment": {"scores": scores, "aggregate": aggregate}}}
 
 
-async def _call_sentiment_service(texts: list[str]) -> list[dict[str, Any]]:
-    ml_url = "http://localhost:8001/predict"
-    try:
-        async for attempt in AsyncRetrying(
-            retry=retry_if_exception_type(Exception),
-            stop=stop_after_attempt(2),
-            wait=wait_exponential(min=1, max=5),
-            reraise=True,
-        ):
-            with attempt:
-                async with aiohttp.ClientSession() as session:
-                    async with session.post(
-                        ml_url,
-                        json={"texts": texts},
-                        timeout=aiohttp.ClientTimeout(total=15),
-                    ) as resp:
-                        if resp.status != 200:
-                            raise MLServiceError(f"Sentiment service error: {resp.status}")
-                        data = await resp.json()
-                        return data.get("predictions", [])  # type: ignore[no-any-return]
-    except MLServiceError:
-        raise
-    except Exception as exc:
-        logger.warning("sentiment.service_unavailable", error=str(exc))
+async def _call_sentiment_service(settings: Settings, texts: list[str]) -> list[dict[str, Any]]:
+    data = await post_ml(settings.ml_service_url, SENTIMENT_PATH, {"texts": texts}, timeout=15)
+    if not data:
         return []
-    return []
+    predictions: list[dict[str, Any]] = data.get("predictions", [])
+    return predictions
 
 
 def _aggregate_scores(scores: list[dict[str, Any]]) -> dict[str, float]:

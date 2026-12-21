@@ -31,31 +31,39 @@ _AnyClient = AnthropicClient | OpenAIClient
 class LLMRouter:
     """Routes LLM calls to cheap or premium model based on TaskComplexity.
 
-    Primary provider is always OpenAI. Anthropic clients are created only when
-    ANTHROPIC_API_KEY is set; requests for Anthropic without a key fall back to
+    Primary provider is Groq when GROQ_API_KEY is set, otherwise OpenAI.
+    Anthropic clients are created only when ANTHROPIC_API_KEY is set; requests for
+    Anthropic without a key fall back to
     the OpenAI client with a warning.
     """
 
     def __init__(self, settings: Settings) -> None:
+        timeout = settings.llm_timeout_seconds
         if settings.groq_api_key is not None:
+            # Groq does not serve OpenAI models, so it uses its own model settings.
+            # (Previously it was sent gpt-4o-mini / gpt-4o and every call failed.)
             groq_key = settings.groq_api_key.get_secret_value()
             self._cheap: _AnyClient = GroqClient(
                 api_key=groq_key,
-                model=settings.llm_cheap_model,
+                model=settings.llm_groq_cheap_model,
+                timeout=timeout,
             )
             self._premium: _AnyClient = GroqClient(
                 api_key=groq_key,
-                model=settings.llm_premium_model,
+                model=settings.llm_groq_premium_model,
+                timeout=timeout,
             )
         else:
             openai_key = settings.openai_api_key.get_secret_value()
             self._cheap = OpenAIClient(
                 api_key=openai_key,
                 model=settings.llm_cheap_model,
+                timeout=timeout,
             )
             self._premium = OpenAIClient(
                 api_key=openai_key,
                 model=settings.llm_premium_model,
+                timeout=timeout,
             )
 
         # Anthropic clients — instantiated only when key is present
@@ -66,10 +74,12 @@ class LLMRouter:
             self._anthropic_cheap = AnthropicClient(
                 api_key=anthropic_key,
                 model=settings.llm_anthropic_cheap_model,
+                timeout=timeout,
             )
             self._anthropic_premium = AnthropicClient(
                 api_key=anthropic_key,
                 model=settings.llm_anthropic_premium_model,
+                timeout=timeout,
             )
 
     def get_client(

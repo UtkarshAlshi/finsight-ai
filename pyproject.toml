@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "finsight-ai"
-version = "0.1.0"
+version = "0.2.0"
 description = "Portfolio project: multi-agent financial document Q&A with hybrid RAG, LangGraph orchestration, and a full observability stack"
 requires-python = ">=3.11,<3.12"
 dependencies = [
@@ -35,6 +35,9 @@ dependencies = [
     "transformers==4.46.3",
     "scikit-learn==1.5.2",
     "prophet==1.1.6",
+    # cmdstanpy 1.3 requires a CmdStan makefile that prophet 1.1.6's bundled CmdStan
+    # lacks, so every Prophet fit failed ("no attribute stan_backend").
+    "cmdstanpy==1.2.5",
     "numpy==1.26.4",
     "pandas==2.2.3",
 
@@ -129,6 +132,7 @@ exclude = ["tests/", "notebooks/", "airflow/", "scripts/", "deploy/"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 addopts = "-v --tb=short"
 markers = [

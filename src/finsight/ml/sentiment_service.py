@@ -6,6 +6,7 @@ cached in module state. Prometheus histograms track inference latency.
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -90,7 +91,7 @@ def create_sentiment_app() -> FastAPI:
             for _ in req.texts:
                 results.append(SentimentScore(label="neutral", score=1.0))
         else:
-            raw = model(req.texts, truncation=True, max_length=512)
+            raw = await asyncio.to_thread(model, req.texts, truncation=True, max_length=512)
             for text_scores in raw:
                 # Each text_scores is a list of {label, score}; pick top label
                 if isinstance(text_scores, list) and text_scores:

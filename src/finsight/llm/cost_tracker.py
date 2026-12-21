@@ -15,13 +15,18 @@ from finsight.obs.metrics import llm_cost_usd_total, llm_tokens_total
 
 logger = structlog.get_logger()
 
-# Pricing per million tokens (input / output) in USD, as of 2025-Q2
+# Pricing per million tokens (input / output) in USD. This is the single pricing
+# table: the LLM clients used to keep a second, disagreeing copy (gpt-4o was
+# $2.50 there and $5.00 here). Update both columns when providers change prices.
 _PRICING: dict[str, tuple[float, float]] = {
     "claude-haiku-4-5-20251001": (0.80, 4.00),
     "claude-sonnet-4-6": (3.00, 15.00),
     "claude-opus-4-7": (15.00, 75.00),
-    "gpt-4o": (5.00, 15.00),
+    "gpt-4o": (2.50, 10.00),
     "gpt-4o-mini": (0.15, 0.60),
+    # Groq (open-weight models)
+    "llama-3.1-8b-instant": (0.05, 0.08),
+    "llama-3.3-70b-versatile": (0.59, 0.79),
 }
 
 _PER_MILLION = 1_000_000.0
