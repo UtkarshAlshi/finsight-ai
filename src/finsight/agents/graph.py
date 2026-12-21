@@ -158,13 +158,18 @@ def _context_block(state: GraphState, limit: int = 8) -> str:
     for c in state.retrieved_context[:limit]:
         header = f"[{c.get('ticker', '?')}:{c.get('section', '?')} ({c.get('filing_date', '?')})]"
         parts.append(f"{header}\n{c.get('text', '')}")
+    # Filing excerpts the analyst agent worked from are sources too.
+    parts += list(state.ml_outputs.get("analyst_sources") or [])[:limit]
     return "\n\n---\n\n".join(parts)
 
 
 def _supplementary_block(ml: dict[str, Any]) -> str:
     parts: list[str] = []
     if ml.get("analyst"):
-        parts.append(f"Financial analysis (analyst agent):\n{ml['analyst']}")
+        parts.append(
+            "Financial analysis (analyst agent; UNVERIFIED — use a figure from it only if "
+            f"the same figure appears in CONTEXT):\n{ml['analyst']}"
+        )
     if ml.get("sentiment"):
         parts.append(
             f"FinBERT sentiment of the excerpts (mean scores): {ml['sentiment'].get('aggregate')}"

@@ -177,6 +177,25 @@ def test_cache_namespace_separates_companies_and_years() -> None:
     assert cache_namespace("AAPL Q3 results") != cache_namespace("AAPL Q4 results")
 
 
+@pytest.mark.parametrize(
+    ("a", "b"),
+    [
+        ("What were Apple's net sales in 2024?", "What was Apple's net income in 2024?"),
+        ("Apple revenue 2024", "Apple gross margin 2024"),
+        ("Apple EPS in 2024", "Apple free cash flow in 2024"),
+        ("Apple operating income 2024", "Apple net income 2024"),
+    ],
+)
+def test_cache_namespace_separates_financial_measures(a: str, b: str) -> None:
+    assert cache_namespace(a) != cache_namespace(b)
+
+
+def test_cache_namespace_matches_paraphrases_of_same_measure() -> None:
+    assert cache_namespace("What were Apple's net sales in 2024?") == cache_namespace(
+        "Apple total revenue for 2024"
+    )
+
+
 # ── Admin ─────────────────────────────────────────────────────────────────────
 
 

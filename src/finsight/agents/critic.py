@@ -17,7 +17,8 @@ _MAX_CRITIC_ITERATIONS = 3
 
 _CRITIC_SYSTEM = """You are a strict factual critic for financial analysis.
 Your job: decide if the DRAFT ANSWER is grounded in the provided CONTEXT excerpts
-and SUPPLEMENTARY DATA (model outputs such as forecasts and sentiment scores).
+(SEC filing text) and SUPPLEMENTARY DATA (numeric model outputs such as forecasts
+and sentiment scores).
 Rules:
 - FAIL if the draft makes any factual claim not supported by the context or supplementary data
 - FAIL if the draft contains hedging phrases like "I believe" or "likely"
@@ -45,9 +46,20 @@ def parse_verdict(raw: str) -> tuple[str, str]:
     return verdict, reason
 
 
+def _context(state: GraphState) -> str:
+    texts = [c.get("text", "") for c in state.retrieved_context[:10]]
+    texts += list(state.ml_outputs.get("analyst_sources") or [])[:10]
+    return "\n---\n".join(t for t in texts if t)
+
+
 def _supplementary(state: GraphState) -> str:
+    """Numeric model outputs only.
+
+    The analyst agent's output is LLM-generated prose, so it is never evidence:
+    its source filing excerpts are added to CONTEXT instead (see _context).
+    """
     parts: list[str] = []
-    for key in ("analyst", "sentiment", "forecast"):
+    for key in ("sentiment", "forecast"):
         value = state.ml_outputs.get(key)
         if value:
             rendered = value if isinstance(value, str) else json.dumps(value, default=str)
@@ -76,8 +88,7 @@ async def critic_node(state: GraphState, settings: Settings) -> dict[str, object
             "final_answer": state.draft_answer,
         }
 
-    context_parts = [c.get("text", "") for c in state.retrieved_context[:10]]
-    context_str = "\n---\n".join(context_parts) or "(no context retrieved)"
+    context_str = _context(state) or "(no context retrieved)"
 
     prompt = (
         f"CONTEXT:\n{context_str}\n\n"

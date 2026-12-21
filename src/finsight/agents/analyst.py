@@ -38,15 +38,16 @@ async def analyst_node(state: GraphState, settings: Settings) -> dict[str, Any]:
     tickers = extract_tickers(state.question)
     if not tickers:
         logger.debug("analyst.no_tickers_found")
-        return {"ml_outputs": {"analyst": None}}
+        return {"ml_outputs": {"analyst": None, "analyst_sources": []}}
 
     rows = await _query_financials(settings, tickers)
     if not rows:
-        return {"ml_outputs": {"analyst": None}}
+        return {"ml_outputs": {"analyst": None, "analyst_sources": []}}
 
-    context = "\n\n".join(
+    sources = [
         f"[{r['ticker']} {r['form_type']} {r['filing_date']}]\n{r['text'][:500]}" for r in rows
-    )
+    ]
+    context = "\n\n".join(sources)
     prompt = (
         f"Financial data for {', '.join(tickers)}:\n\n{context}\n\n"
         f"Question: {state.question}\n\n"
@@ -58,7 +59,10 @@ async def analyst_node(state: GraphState, settings: Settings) -> dict[str, Any]:
     analysis = await client.generate(prompt, system=_ANALYST_SYSTEM)
 
     logger.info("analyst.done", tickers=tickers, rows=len(rows))
-    return {"ml_outputs": {"analyst": analysis}}
+    # The filing excerpts the analysis was built from travel with it, so the critic
+    # can verify the analyst's figures against source text rather than trusting
+    # LLM-generated analysis as evidence.
+    return {"ml_outputs": {"analyst": analysis, "analyst_sources": sources}}
 
 
 async def _query_financials(settings: Settings, tickers: list[str]) -> list[dict[str, Any]]:

@@ -30,6 +30,37 @@ _YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
 _FY_RE = re.compile(r"\bfy\s?'?(\d{2,4})\b", re.IGNORECASE)
 _QUARTER_RE = re.compile(r"\bq([1-4])\b", re.IGNORECASE)
 
+# Financial measures that embed close together but need different answers
+# ("Apple net sales 2024" vs "Apple net income 2024"). Order matters: more
+# specific phrases are checked first and consume their text.
+_MEASURES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("net_income", re.compile(r"\bnet\s+(income|earnings|profit)\b", re.I)),
+    ("operating_income", re.compile(r"\boperating\s+(income|profit)\b|\bebit\b", re.I)),
+    ("gross_margin", re.compile(r"\bgross\s+(margin|profit)\b", re.I)),
+    ("operating_margin", re.compile(r"\boperating\s+margin\b", re.I)),
+    ("margin", re.compile(r"\bmargins?\b", re.I)),
+    ("eps", re.compile(r"\beps\b|\bearnings\s+per\s+share\b", re.I)),
+    ("cash_flow", re.compile(r"\b(free\s+)?cash\s+flows?\b", re.I)),
+    ("debt", re.compile(r"\bdebt\b|\bborrowings?\b", re.I)),
+    ("expenses", re.compile(r"\b(r&d|research\s+and\s+development|expenses?|costs?)\b", re.I)),
+    ("buybacks", re.compile(r"\b(buybacks?|repurchases?|dividends?)\b", re.I)),
+    ("risk", re.compile(r"\brisks?\b", re.I)),
+    ("guidance", re.compile(r"\b(outlook|guidance|forecast|projection)s?\b", re.I)),
+    ("sentiment", re.compile(r"\bsentiment\b", re.I)),
+    ("revenue", re.compile(r"\b(revenues?|net\s+sales|sales|top\s+line)\b", re.I)),
+    ("income", re.compile(r"\b(income|earnings|profits?)\b", re.I)),
+)
+
+
+def _measures(question: str) -> list[str]:
+    found: list[str] = []
+    text = question
+    for name, pattern in _MEASURES:
+        if pattern.search(text):
+            found.append(name)
+            text = pattern.sub(" ", text)
+    return sorted(found)
+
 
 class Services:
     """Process-wide clients created in the app lifespan and stored on ``app.state``."""
@@ -113,12 +144,18 @@ class AdminDisabledError(FinSightError):
 
 
 def cache_namespace(question: str) -> str:
-    """Entities embeddings cannot tell apart: tickers, years, fiscal years, quarters."""
+    """Entities embeddings cannot tell apart: tickers, years, quarters and the measure asked for.
+
+    A cache hit is only considered between questions that agree on all of them.
+    """
     tickers = sorted(extract_tickers(question))
     years = sorted(set(_YEAR_RE.findall(question)))
     fys = sorted({m[-2:] for m in _FY_RE.findall(question)})
     quarters = sorted({f"q{q}" for q in _QUARTER_RE.findall(question)})
-    return "|".join(["-".join(tickers), "-".join(years), "-".join(fys), "-".join(quarters)])
+    measures = _measures(question)
+    return "|".join(
+        ["-".join(tickers), "-".join(years), "-".join(fys), "-".join(quarters), "-".join(measures)]
+    )
 
 
 async def cache_get(services: Services, question: str) -> dict[str, Any] | None:

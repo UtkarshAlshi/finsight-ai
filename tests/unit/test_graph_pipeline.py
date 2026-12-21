@@ -235,3 +235,44 @@ async def test_research_node_filters_by_single_ticker() -> None:
         await research_node(GraphState(question="q", tickers=["AAPL"]), Settings())
 
     retriever.return_value.retrieve.assert_awaited_once_with("q", ticker="AAPL")
+
+
+@pytest.mark.asyncio
+async def test_critic_uses_analyst_sources_not_analyst_prose_as_evidence() -> None:
+    from finsight.agents.critic import critic_node
+
+    generate = AsyncMock(return_value="PASS")
+    state = GraphState(
+        question="q",
+        draft_answer="Gross margin was 46.2%.",
+        retrieved_context=[{"text": "Net sales were $416B."}],
+        ml_outputs={
+            "analyst": "INVENTED: operating margin 99%",
+            "analyst_sources": ["[AAPL 10-K 2025-10-31]\nGross margin was 46.2%."],
+            "forecast": {"AAPL": {"forecast": [1]}},
+        },
+    )
+    with patch("finsight.agents.critic.LLMRouter", _llm(generate)):
+        await critic_node(state, Settings())
+
+    prompt = generate.await_args.args[0]
+    assert "INVENTED" not in prompt  # generated analysis is not evidence
+    assert "Gross margin was 46.2%." in prompt.split("SUPPLEMENTARY DATA")[0]
+    assert "[forecast]" in prompt
+
+
+@pytest.mark.asyncio
+async def test_synthesis_marks_analyst_unverified_and_includes_its_sources() -> None:
+    from finsight.agents.graph import _synthesise_node
+
+    generate = AsyncMock(return_value="answer")
+    state = GraphState(
+        question="q",
+        draft_answer="draft",
+        ml_outputs={"analyst": "analysis text", "analyst_sources": ["SOURCE ROW"]},
+    )
+    with patch("finsight.llm.router.LLMRouter", _llm(generate)):
+        await _synthesise_node(state, Settings())
+    prompt = generate.await_args.args[0]
+    assert "UNVERIFIED" in prompt
+    assert "SOURCE ROW" in prompt.split("RESEARCH DRAFT")[0]
