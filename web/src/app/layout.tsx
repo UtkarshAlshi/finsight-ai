@@ -3,7 +3,7 @@ import "./globals.css";
 
 export const metadata: Metadata = {
   title: "FinSight AI",
-  description: "Multi-agent financial intelligence powered by Claude",
+  description: "Multi-agent Q&A over SEC filings",
 };
 
 export default function RootLayout({

@@ -1,4 +1,4 @@
-"""Seed Qdrant with SEC filings for ~10 large-cap tickers.
+"""Seed Qdrant + Postgres with SEC filings for the configured tickers (SEC_TICKERS).
 
 Usage:
     uv run python scripts/seed_qdrant.py
@@ -20,7 +20,13 @@ import typer
 
 logger = structlog.get_logger()
 
-SEED_TICKERS = ["AAPL", "MSFT", "GOOGL", "META", "AMZN", "NVDA", "TSLA", "JPM", "V", "WMT"]
+
+def _default_tickers() -> list[str]:
+    """SEC_TICKERS from the environment/.env (README: Phase 1 seeds AAPL + MSFT)."""
+    from finsight.config import get_settings
+
+    return get_settings().ticker_list
+
 
 # Known-good AAPL 10-K URL used to verify SEC archive access before the main loop.
 _SEC_PROBE_URL = (
@@ -32,14 +38,16 @@ app = typer.Typer()
 
 @app.command()
 def main(
-    tickers: list[str] = typer.Option(SEED_TICKERS, "--ticker", "-t"),
+    tickers: list[str] = typer.Option(
+        None, "--ticker", "-t", help="Ticker(s) to ingest. Default: SEC_TICKERS."
+    ),
     dry_run: bool = typer.Option(False, "--dry-run"),
     reset: bool = typer.Option(
         False, "--reset", help="Clear all stored filings and re-ingest from scratch."
     ),
 ) -> None:
     """Download SEC filings and ingest them into Qdrant + Postgres."""
-    asyncio.run(_seed(tickers, dry_run, reset))
+    asyncio.run(_seed(tickers or _default_tickers(), dry_run, reset))
 
 
 async def _verify_sec_access(user_agent: str) -> None:
@@ -61,13 +69,11 @@ async def _verify_sec_access(user_agent: str) -> None:
             )
 
 
-async def _reset_stores(settings: object) -> None:  # type: ignore[type-arg]
-    """Delete data/raw marker files, drop+recreate Qdrant collection, truncate Postgres chunks."""
-    from sqlalchemy import text
-    from sqlalchemy.ext.asyncio import AsyncSession
-
-    from finsight.config import Settings  # type: ignore[attr-defined]
-    from finsight.rag.stores import PostgresStore, QdrantStore  # type: ignore[attr-defined]
+async def _reset_stores(settings: object) -> None:
+    """Delete data/raw marker files, drop the Qdrant collection, recreate Postgres chunks."""
+    from finsight.config import Settings
+    from finsight.db import reset_schema
+    from finsight.rag.stores import PostgresStore, QdrantStore
 
     assert isinstance(settings, Settings)
 
@@ -77,45 +83,17 @@ async def _reset_stores(settings: object) -> None:  # type: ignore[type-arg]
         logger.info("seed.reset.raw_deleted", path=str(raw_dir))
     raw_dir.mkdir(parents=True, exist_ok=True)
 
-    qdrant = QdrantStore(settings)
-    existing = await qdrant._client.get_collections()
-    names = [c.name for c in existing.collections]
-    if settings.qdrant_collection in names:
-        await qdrant._client.delete_collection(settings.qdrant_collection)
-        logger.info("seed.reset.qdrant_collection_deleted", name=settings.qdrant_collection)
-    await qdrant.ensure_collection()
+    # The collection is recreated by the ingest pipeline with the embedding
+    # model's real vector size, so only delete it here.
+    await QdrantStore(settings).delete_collection()
 
-    pg = PostgresStore(settings)
-    async with AsyncSession(pg._engine) as session:
-        await session.execute(text("DROP TABLE IF EXISTS document_chunks CASCADE"))
-        await session.execute(
-            text(
-                """
-                CREATE TABLE document_chunks (
-                    chunk_id         TEXT PRIMARY KEY,
-                    text             TEXT NOT NULL,
-                    ticker           TEXT NOT NULL,
-                    form_type        TEXT NOT NULL,
-                    accession_number TEXT NOT NULL,
-                    filing_date      TEXT NOT NULL,
-                    section          TEXT,
-                    search_vector    tsvector
-                )
-                """
-            )
-        )
-        await session.execute(
-            text("CREATE INDEX idx_dc_search_vector ON document_chunks USING GIN (search_vector)")
-        )
-        await session.execute(text("CREATE INDEX idx_dc_ticker ON document_chunks (ticker)"))
-        await session.commit()
+    await reset_schema(PostgresStore(settings).engine)
     logger.info("seed.reset.postgres_recreated")
 
 
 async def _seed(tickers: list[str], dry_run: bool, reset: bool) -> None:
     from finsight.config import get_settings
-    from finsight.ingestion.sec_edgar import SecEdgarFetcher
-    from finsight.rag.ingest import ingest_documents
+    from finsight.ingestion.pipeline import ingest_tickers
 
     settings = get_settings()
     logger.info("seed.start", tickers=tickers, dry_run=dry_run, reset=reset)
@@ -127,30 +105,16 @@ async def _seed(tickers: list[str], dry_run: bool, reset: bool) -> None:
         await _reset_stores(settings)
         logger.info("seed.reset.done")
 
-    fetcher = SecEdgarFetcher(settings)
-    for ticker in tickers:
-        logger.info("seed.ticker", ticker=ticker)
-        filings = await fetcher.fetch_latest_filings(ticker)
-        if not dry_run:
-            for filing in filings:
-                try:
-                    await ingest_documents([filing], settings)
-                    fetcher.mark_ingested(filing)
-                    logger.info(
-                        "seed.filing.ingested",
-                        ticker=filing.ticker,
-                        accession=filing.accession_number,
-                    )
-                except Exception as exc:
-                    logger.error(
-                        "seed.filing.ingest_failed",
-                        ticker=filing.ticker,
-                        accession=filing.accession_number,
-                        error=str(exc),
-                    )
-        logger.info("seed.ticker.done", ticker=ticker, count=len(filings))
+    results = await ingest_tickers(tickers, settings, dry_run=dry_run)
 
+    print("\nticker  fetched  ingested  failed")
+    for r in results:
+        print(f"{r.ticker:<7} {r.fetched:>7}  {r.ingested:>8}  {r.failed:>6}")
+        for err in r.errors:
+            print(f"        ! {err}")
     logger.info("seed.complete", total_tickers=len(tickers))
+    if any(r.errors for r in results):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

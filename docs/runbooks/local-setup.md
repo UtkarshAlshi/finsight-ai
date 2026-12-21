@@ -45,12 +45,14 @@ before running; optional keys can be left at their defaults.
 
 | Variable | Required | Notes |
 |---|---|---|
-| `OPENAI_API_KEY` | **Required** | Needed for LLM synthesis. Set to `sk-...` with active billing. |
+| `GROQ_API_KEY` | **One of these two** | Free tier at console.groq.com. When set, Groq (Llama 3.x) is used. |
+| `OPENAI_API_KEY` | **One of these two** | Used when `GROQ_API_KEY` is blank. Needs active billing. |
 | `SEC_EDGAR_USER_AGENT` | **Required** | Must be `"AppName contact@email.com"` per EDGAR policy. |
 | `LANGFUSE_PUBLIC_KEY` | Optional | Get from Langfuse Cloud. Leave blank to disable tracing. |
 | `LANGFUSE_SECRET_KEY` | Optional | Paired with the public key. |
 | `LANGFUSE_HOST` | Optional | Default: `https://cloud.langfuse.com`. |
-| `ANTHROPIC_API_KEY` | Optional | Only needed if you want to test the Anthropic fallback path. |
+| `ANTHROPIC_API_KEY` | Optional | Only for the Anthropic fallback path. Leave **blank** otherwise — any non-empty value counts as a key. |
+| `ADMIN_API_KEY` | Optional | Enables `/admin/stats` and `/admin/ingest` (send as `X-Admin-Key`). |
 | `POSTGRES_DSN` | Pre-set | Default uses port 5433 (see note). |
 
 > **Port 5433 note:** Postgres is exposed on host port 5433, not 5432,
@@ -65,7 +67,8 @@ before running; optional keys can be left at their defaults.
 make up
 ```
 
-Expected output: all 6 containers reach `healthy` status within ~60 s.
+Expected output: the 6 backend containers reach `healthy` and the `web`
+container starts. The first `make up` builds the images (several minutes).
 
 ```
 NAME                STATUS          PORTS
@@ -77,8 +80,9 @@ finsight-api        healthy         0.0.0.0:8000->8000/tcp
 finsight-ml         healthy         0.0.0.0:8001->8001/tcp
 ```
 
-The `api` container will show `(health: starting)` for up to 30 s while
-the embedding and reranker models load. This is normal.
+On first start the `api` container downloads the embedding and reranker
+models (~2.5 GB) into the `hf_cache` volume and shows `(health: starting)`
+for a few minutes. Later starts load them from the volume in ~30 s.
 
 Check logs:
 
@@ -96,7 +100,9 @@ docker compose logs -f api
 make migrate
 ```
 
-This runs Alembic against the Postgres container. Expect ~2 s.
+This runs Alembic (`migrations/`) against the Postgres container and creates
+the `document_chunks` table and its BM25 (GIN/tsvector) index. Expect ~2 s.
+It is idempotent and safe on databases created by older versions.
 
 ---
 
@@ -106,7 +112,8 @@ This runs Alembic against the Postgres container. Expect ~2 s.
 make ingest
 ```
 
-This runs `scripts/seed_qdrant.py` against AAPL and MSFT SEC filings.
+This runs `scripts/seed_qdrant.py` for the tickers in `SEC_TICKERS`
+(`.env.example`: AAPL and MSFT) and prints a per-ticker summary.
 
 **Expected runtime:** 10–20 minutes on Apple Silicon (MPS), longer on Intel CPU.
 The seed script runs on the host (not inside Docker), so it uses MPS when available.
@@ -117,7 +124,16 @@ already-processed filings.
 To seed additional tickers:
 
 ```bash
-uv run python scripts/seed_qdrant.py --tickers GOOGL,META
+uv run python scripts/seed_qdrant.py --ticker GOOGL --ticker META
+```
+
+Or, with `ADMIN_API_KEY` set, trigger it on the running API:
+
+```bash
+curl -s -X POST http://localhost:8000/admin/ingest \
+  -H "X-Admin-Key: $ADMIN_API_KEY" -H "Content-Type: application/json" \
+  -d '{"tickers": ["GOOGL"]}'
+# → {"job_id": "...", "status": "queued", ...}; poll GET /admin/ingest/<job_id>
 ```
 
 ---
@@ -135,19 +151,49 @@ curl -s -X POST http://localhost:8000/api/v1/query \
 - BM25 search on Postgres
 - Dense vector search on Qdrant (CPU embedding of the query)
 - RRF fusion + cross-encoder reranking
-- LLM synthesis via OpenAI
+- LLM draft + groundedness check (Groq or OpenAI)
 
-Subsequent identical queries hit the Redis semantic cache and return in < 1 s.
+Subsequent semantically-equivalent queries about the same company and period
+hit the Redis semantic cache and return in < 1 s (`"cached": true`).
+
+The response also reports `"grounded"` (the critic verified every claim
+against the retrieved excerpts) and `"route"` (which agents ran).
 
 ---
 
 ## 7. Verify health endpoints
 
 ```bash
-curl http://localhost:8000/health          # api
+curl http://localhost:8000/health          # api liveness
+make ready                                 # api readiness: postgres, qdrant, redis, ml
 curl http://localhost:8001/health          # ml service
 curl http://localhost:6333/healthz         # qdrant (browser-friendly)
 ```
+
+---
+
+## 8. Web UI
+
+`make up` also starts the Next.js chat UI at http://localhost:3000. It shows
+pipeline progress while a query runs, then the answer with its sources.
+
+For UI development with hot reload (API running on :8000):
+
+```bash
+make web-install
+make web-dev        # http://localhost:3000, proxies /api/* to BACKEND_URL (default :8000)
+```
+
+---
+
+## 9. Evaluation
+
+```bash
+make eval    # RAGAS + LLM judge over the AAPL/MSFT questions → docs/eval_reports/
+```
+
+RAGAS uses the same provider as the app (Groq or OpenAI) as its judge LLM and
+the local embedding model, so it works on the free Groq tier.
 
 ---
 
@@ -192,10 +238,31 @@ only LLM synthesis (steps 5–7) requires it.
 
 Symptom: `qdrant_client.http.exceptions.UnexpectedResponse: 404 Not Found`
 
-Cause: `make migrate` was skipped, or `make ingest` has not completed.
+Cause: `make ingest` has not completed.
 
 Fix: Run `make migrate` then `make ingest`. The collection is created during
-the first ingest run.
+the first ingest run, sized to the embedding model's dimension.
+
+### Embedding dimension mismatch
+
+Symptom: ingest fails with `stores 1024-dim vectors but the embedding model produces 384-dim vectors`.
+
+Cause: `EMBEDDING_MODEL` was changed (e.g. to `bge-small-en-v1.5`) after data was ingested.
+
+Fix: `uv run python scripts/seed_qdrant.py --reset` to re-ingest with the new model.
+
+### Answers never include sentiment or forecasts
+
+Check `make ready`: if `ml_service` is not ok, the API cannot reach the ML
+container (`ML_SERVICE_URL`, `http://ml:8001` inside compose). The agents
+degrade gracefully, so answers still come back — just without ML enrichment.
+Forecast history currently covers AAPL, MSFT and GOOGL.
+
+### Groq "model not found"
+
+Groq serves open-weight models only. Set `LLM_GROQ_CHEAP_MODEL` /
+`LLM_GROQ_PREMIUM_MODEL` (defaults: `llama-3.1-8b-instant`, `llama-3.3-70b-versatile`)
+— not the OpenAI `LLM_CHEAP_MODEL` names.
 
 ### Langfuse traces not appearing
 

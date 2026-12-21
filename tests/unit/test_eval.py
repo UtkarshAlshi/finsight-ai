@@ -99,7 +99,7 @@ async def test_judge_answer_calls_llm() -> None:
 
 
 @pytest.mark.asyncio
-async def test_ragas_runner_summary_structure() -> None:
+async def test_ragas_runner_summary_structure(tmp_path: Path) -> None:
     """run_eval should return a summary with expected keys."""
     from finsight.config import Settings
     from finsight.eval.ragas_runner import run_eval
@@ -118,10 +118,55 @@ async def test_ragas_runner_summary_structure() -> None:
             return_value={"faithfulness": 0.9, "answer_relevancy": 0.85},
         ),
     ):
-        summary = await run_eval(settings, max_questions=2)
+        summary = await run_eval(settings, max_questions=2, results_dir=tmp_path)
 
     assert "total" in summary
     assert "answered" in summary
     assert "avg_faithfulness" in summary
     assert "avg_answer_relevancy" in summary
     assert summary["total"] == 2
+
+
+@pytest.mark.asyncio
+async def test_ragas_runner_filters_by_ticker(tmp_path: Path) -> None:
+    from finsight.config import Settings
+    from finsight.eval.ragas_runner import run_eval
+
+    mock_state = AsyncMock()
+    mock_state.final_answer = "x"
+    mock_state.draft_answer = ""
+    mock_state.retrieved_context = []
+    with (
+        patch("finsight.agents.graph.run_query", return_value=mock_state),
+        patch(
+            "finsight.eval.ragas_runner._ragas_score",
+            return_value={"faithfulness": 1.0, "answer_relevancy": 1.0},
+        ),
+    ):
+        summary = await run_eval(Settings(), tickers=["MSFT"], results_dir=tmp_path)
+
+    dataset = json.loads((Path("src/finsight/eval/datasets/eval_questions.json")).read_text())
+    expected = sum(1 for d in dataset if "MSFT" in d.get("tickers", []))
+    assert summary["total"] == expected > 0
+    assert Path(summary["output_path"]).parent == tmp_path
+
+
+def test_run_eval_report_handles_missing_metrics() -> None:
+    """The old report used f"{'N/A':.3f}" and crashed whenever a metric was missing."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("run_eval", "scripts/run_eval.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    report = mod.build_report(
+        {
+            "total": 1,
+            "answered": 0,
+            "ragas_enabled": False,
+            "results": [{"id": "q1", "latency_seconds": 1.0, "answer": ""}],
+        },
+        "20260101",
+    )
+    assert "N/A" in report and "RAGAS disabled" in report

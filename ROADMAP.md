@@ -28,7 +28,24 @@ working system rather than a partially-ingested one.
 | Full 10-ticker ingestion | CPU embedding throughput inside Docker made batch ingestion of all 10 tickers impractical. AAPL + MSFT are seeded (~3,400 chunks). See [ADR-004](docs/adr/ADR-004-scope-reduction-two-tickers.md). |
 | End-to-end synthesis demo | Final LLM synthesis requires an OpenAI key with active billing credit. The retrieval path is verified; the synthesis step is blocked on billing setup. |
 | Live evaluation run with published RAGAS scores | The harness is built and unit-tested. Running it against the live system requires the synthesis path to work. Deferred with the synthesis demo. |
-| Web UI | Deprioritised in favour of validating the backend pipeline first. |
+| Web UI | Deprioritised in favour of validating the backend pipeline first. ✅ Shipped in 0.2.0. |
+
+---
+
+## Phase 1.5 — Hardening ✅ Complete (2026-12-21, v0.2.0)
+
+Bug-fix and completion pass: the agent graph now actually runs the enrichment agents
+and keeps their outputs; the ML service is reachable; BM25 matches natural-language
+questions; Groq works end to end; rate limiting, semantic cache and circuit breakers
+are wired in; Alembic migrations, admin ingest API, `/ready`, the web UI and a working
+eval CLI were added. See [CHANGELOG.md](CHANGELOG.md#020--2026-12-21--bug-fix-and-completion-pass).
+
+**Next up (carry into Phase 2):**
+- Run `make eval` against a seeded stack and publish the RAGAS / judge scores
+- Conversation memory keyed by `session_id` (Redis), so follow-ups resolve "it"/"they"
+- Real revenue history for the forecast service (parse Item 8 / XBRL `companyfacts`
+  instead of the hard-coded AAPL/MSFT/GOOGL fallback table)
+- Persist admin ingest jobs (currently in-process memory) and move them to a worker queue
 
 ---
 

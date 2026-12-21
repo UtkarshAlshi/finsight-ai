@@ -37,7 +37,7 @@ jobs:
         run: uv run mypy src/finsight/
 
       - name: Unit tests
-        run: uv run pytest tests/unit/ -q --tb=short
+        run: uv run pytest tests/unit/ -q --tb=short --cov=src/finsight
 
       - name: Upload coverage
         if: always()
@@ -46,3 +46,23 @@ jobs:
           name: coverage
           path: .coverage
           retention-days: 7
+
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run type-check
+      - run: npm run build

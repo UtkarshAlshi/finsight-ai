@@ -2,43 +2,34 @@
 
 from __future__ import annotations
 
-import os
+import asyncio
 from functools import lru_cache
 
 import numpy as np
 import structlog
-import torch
 from qdrant_client.models import PointStruct
-from sentence_transformers import SentenceTransformer
 
 from finsight.config import Settings
 from finsight.ingestion.sec_edgar import Filing
 from finsight.rag.chunker import Chunk, chunk_filing
+from finsight.rag.embeddings import embedding_dimension, get_embedder
 from finsight.rag.stores import PostgresStore, QdrantStore
 
 logger = structlog.get_logger()
 
 _BATCH_SIZE = 32
 
-# Prevent SentenceTransformer from phoning home for model-update checks.
-# The model is already cached locally; remote calls only add latency and
-# block the event loop if the CDN is unreachable.
-os.environ.setdefault("HF_HUB_OFFLINE", "1")
-os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+# Note: to stop SentenceTransformer checking the Hub for model updates once the
+# models are cached, export HF_HUB_OFFLINE=1 in the environment (see .env.example).
+# It must not be forced here: on a fresh machine it makes the first download fail.
 
 
 class EmbeddingService:
-    """Wraps SentenceTransformer for batch embedding with normalisation."""
+    """Wraps the shared SentenceTransformer for batch embedding with normalisation."""
 
     def __init__(self, model_name: str) -> None:
-        if torch.backends.mps.is_available():
-            device = "mps"
-        elif torch.cuda.is_available():
-            device = "cuda"
-        else:
-            device = "cpu"
-        logger.info("embedding.device_selected", device=device)
-        self._model = SentenceTransformer(model_name, device=device)
+        self._model = get_embedder(model_name)
+        self.dimension = embedding_dimension(self._model)
 
     def embed_batch(self, texts: list[str]) -> list[list[float]]:
         vecs = self._model.encode(texts, normalize_embeddings=True, show_progress_bar=False)
@@ -65,7 +56,8 @@ async def ingest_documents(filings: list[Filing], settings: Settings) -> None:
     qdrant = QdrantStore(settings)
     pg = PostgresStore(settings)
 
-    await qdrant.ensure_collection()
+    await pg.ensure_schema()
+    await qdrant.ensure_collection(vector_size=embedding_svc.dimension)
 
     for filing in filings:
         chunks = chunk_filing(
@@ -100,9 +92,11 @@ async def _upsert_batch(
     pg: PostgresStore,
 ) -> None:
     texts = [c.text for c in chunks]
-    vectors = embedding_svc.embed_batch(texts)
+    # Embedding is synchronous and slow on CPU; keep the event loop responsive.
+    vectors = await asyncio.to_thread(embedding_svc.embed_batch, texts)
 
     points: list[PointStruct] = []
+    rows: list[dict[str, object]] = []
     for chunk, vec in zip(chunks, vectors, strict=True):
         payload = {
             "chunk_id": chunk.chunk_id,
@@ -115,17 +109,8 @@ async def _upsert_batch(
             "chunk_index": chunk.chunk_index,
         }
         points.append(PointStruct(id=chunk.chunk_id, vector=vec, payload=payload))
+        rows.append({k: v for k, v in payload.items() if k != "chunk_index"})
 
-        await pg.store_chunk(
-            {
-                "chunk_id": chunk.chunk_id,
-                "text": chunk.text,
-                "ticker": chunk.ticker,
-                "form_type": chunk.form_type,
-                "accession_number": chunk.accession_number,
-                "filing_date": chunk.filing_date,
-                "section": chunk.section,
-            }
-        )
-
+    # One transaction per batch instead of one commit per chunk.
+    await pg.store_chunks(rows)
     await qdrant.upsert(points)

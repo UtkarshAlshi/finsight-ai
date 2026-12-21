@@ -31,6 +31,11 @@ class Settings(BaseSettings):
     llm_premium_model: str = "gpt-4o"
     llm_anthropic_cheap_model: str = "claude-haiku-4-5-20251001"
     llm_anthropic_premium_model: str = "claude-sonnet-4-6"
+    # Groq serves open-weight models only — OpenAI model names are rejected there,
+    # so Groq gets its own model settings.
+    llm_groq_cheap_model: str = "llama-3.1-8b-instant"
+    llm_groq_premium_model: str = "llama-3.3-70b-versatile"
+    llm_timeout_seconds: float = 60.0
 
     # ── Database ──────────────────────────────────────────────
     postgres_dsn: str = "postgresql+asyncpg://finsight:finsight@localhost:5432/finsight"
@@ -55,8 +60,14 @@ class Settings(BaseSettings):
     langfuse_public_key: str = ""
     langfuse_secret_key: SecretStr = Field(default=SecretStr(""))
     langfuse_host: str = "http://localhost:3000"
-    otel_exporter_otlp_endpoint: str = "http://localhost:4317"
+    # Empty disables OTLP export (no collector ships in docker-compose).
+    otel_exporter_otlp_endpoint: str = ""
     otel_service_name: str = "finsight-api"
+    # Print every span to stdout. Off by default: it floods the dev console.
+    otel_console_export: bool = False
+
+    # ── ML service ────────────────────────────────────────────
+    ml_service_url: str = "http://localhost:8001"
 
     # ── SEC EDGAR ─────────────────────────────────────────────
     sec_edgar_user_agent: str = "FinSightAI contact@example.com"
@@ -74,6 +85,18 @@ class Settings(BaseSettings):
     # ── Rate Limiting ─────────────────────────────────────────
     rate_limit_requests: int = 60
     rate_limit_window_seconds: int = 60
+    rate_limit_enabled: bool = True
+    # Only trust X-Forwarded-For when the API sits behind a proxy that sets it;
+    # otherwise any client can spoof the header to dodge the rate limiter.
+    trust_forwarded_for: bool = False
+
+    # ── Semantic cache ────────────────────────────────────────
+    semantic_cache_enabled: bool = True
+
+    # ── Admin / CORS ──────────────────────────────────────────
+    # Admin endpoints are disabled unless this is set; callers send it in X-Admin-Key.
+    admin_api_key: SecretStr | None = None
+    cors_origins: str = "http://localhost:3000"
 
     @field_validator("anthropic_api_key", mode="before")
     @classmethod
@@ -83,7 +106,7 @@ class Settings(BaseSettings):
             return None
         return v
 
-    @field_validator("groq_api_key", mode="before")
+    @field_validator("groq_api_key", "admin_api_key", mode="before")
     @classmethod
     def _empty_groq_to_none(cls, v: object) -> object:
         if isinstance(v, str) and not v.strip():
@@ -93,6 +116,10 @@ class Settings(BaseSettings):
     @property
     def ticker_list(self) -> list[str]:
         return [t.strip() for t in self.sec_tickers.split(",") if t.strip()]
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
 
     @property
     def is_production(self) -> bool:

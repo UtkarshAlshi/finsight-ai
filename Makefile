@@ -1,4 +1,5 @@
-.PHONY: up down test lint eval ingest fmt check migrate seed
+.PHONY: up down install fmt lint check test test-unit test-integration test-cov migrate ingest \
+	eval ready web-install web-dev web-build logs shell clean
 
 # ── Infrastructure ────────────────────────────────────────────
 up:
@@ -47,10 +48,24 @@ ingest:
 	uv run python scripts/seed_qdrant.py
 
 # ── Evaluation ────────────────────────────────────────────────
+# Phase 1 ingests AAPL + MSFT only; questions about other tickers can only score 0.
 eval:
-	uv run python scripts/run_eval.py
+	uv run python scripts/run_eval.py --ticker AAPL --ticker MSFT --judge
+
+# ── Web UI ────────────────────────────────────────────────────
+web-install:
+	cd web && npm ci
+
+web-dev:
+	cd web && npm run dev
+
+web-build:
+	cd web && npm run lint && npm run type-check && npm run build
 
 # ── Helpers ───────────────────────────────────────────────────
+ready:
+	@curl -s http://localhost:8000/ready | python3 -m json.tool
+
 logs:
 	docker compose logs -f api ml
 
