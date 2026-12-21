@@ -29,10 +29,12 @@ C4Context
 | Component | Responsibility |
 |---|---|
 | `api/` | FastAPI entrypoint, routing, middleware (request-id, logging, rate-limit) |
-| `agents/graph.py` | LangGraph orchestrator: router → parallel agents → synthesise → critic |
+| `agents/graph.py` | LangGraph orchestrator: router → research → intent-selected agents (parallel) → synthesise → critic |
 | `agents/research.py` | Hybrid retrieval + LLM draft synthesis with inline citations |
 | `agents/analyst.py` | SQL queries over structured financials (stub in Phase 1) |
-| `agents/sentiment.py` | Calls FinBERT ML service (stub in Phase 1) |
+| `agents/sentiment.py` | Calls FinBERT ML service on the retrieved excerpts |
+| `agents/ml_client.py` | HTTP client for the ML service (`ML_SERVICE_URL`), retries + circuit breaker |
+| `agents/tickers.py` | Ticker extraction from symbols and company names |
 | `agents/forecasting.py` | Calls Prophet ML service (stub in Phase 1) |
 | `agents/critic.py` | PASS/FAIL groundedness check; loops back to synthesise ≤ 3 times |
 | `llm/client.py` | `LLMClient` protocol + OpenAI / Anthropic implementations |
@@ -44,7 +46,7 @@ C4Context
 | `rag/retriever.py` | BM25 (Postgres tsvector) + dense (Qdrant) → RRF → rerank → top-k |
 | `rag/stores.py` | Qdrant client wrapper + Postgres async wrapper |
 | `ingestion/sec_edgar.py` | Async SEC EDGAR fetcher; idempotent by accession number |
-| `ml/sentiment_service.py` | FinBERT FastAPI sub-app: `/predict` endpoint |
+| `ml/sentiment_service.py` | FinBERT FastAPI sub-app, served at `/sentiment/predict` by `ml/server.py` |
 | `ml/forecast_service.py` | Prophet FastAPI sub-app: `/predict` endpoint |
 | `ml/anomaly_service.py` | Isolation forest sub-app: `/predict` endpoint |
 | `obs/tracing.py` | OTel tracer init + Langfuse Cloud integration |
@@ -58,28 +60,31 @@ C4Context
 ```
 User: "What were Apple's main revenue drivers in fiscal 2023?"
 
-1. POST /query → middleware (request-id, rate-limit check)
+1. POST /query → middleware (request-id, metrics) → rate-limit dependency (Redis token bucket)
 2. LLM guardrails (injection / PII scan)
-3. Redis semantic cache lookup (embed query → cosine similarity)
+3. Redis semantic cache lookup, scoped to the question's tickers + years/quarters
    ├── HIT  → return cached response
    └── MISS → continue to graph
-4. LangGraph: router node classifies intent (factual / analysis / sentiment / forecast)
-5. agents node (parallel asyncio.gather):
-   a. research_node:
-      i.  BM25 search on Postgres tsvector
+4. router node: classify intent (factual / analysis / sentiment / forecast) + extract tickers
+5. research node:
+      i.  BM25 search on Postgres tsvector (OR semantics, ts_rank_cd)
       ii. Dense search on Qdrant (query embedded via bge-large-en-v1.5)
+          — filtered to the ticker when exactly one company is named
       iii.RRF fusion (k=60)
       iv. Cross-encoder rerank (bge-reranker-large) → top-5 chunks
-      v.  LLM draft synthesis with [ticker:section] citations (OpenAI gpt-4o)
-   b. analyst_node: SQL ratio queries (Phase 1: returns empty if no structured data)
-   c. sentiment_node: FinBERT via ML service (Phase 1: returns empty if no snippets)
-   d. forecasting_node: Prophet via ML service (Phase 1: returns empty)
-6. synthesise node: premium LLM merges all outputs into final draft answer
-7. critic node: cheap LLM checks groundedness against retrieved context
-   └── FAIL (and iterations < 3) → loop back to synthesise
-   └── PASS or iteration 3 → END
-8. Write to Redis semantic cache
-9. Return answer + citations (SSE stream or JSON)
+      v.  LLM draft with [ticker:section] citations (skipped if nothing was retrieved)
+6. enrich node — agents chosen by intent, run in parallel (asyncio.gather):
+   a. analyst_node (analysis): MD&A excerpts → premium-LLM ratio analysis
+   b. sentiment_node (sentiment): FinBERT on the retrieved excerpts via ML service
+   c. forecasting_node (forecast): Prophet revenue forecast via ML service
+   Each writes its own ml_outputs key (merge reducer); ML failures degrade to None.
+7. synthesise node: premium LLM merges draft + context + ML outputs
+   (pass-through when there is nothing to add and no critic feedback)
+8. critic node: cheap LLM checks groundedness against context + ML outputs
+   └── FAIL (and iterations < 3) → loop back to synthesise *with the critic's reason*
+   └── PASS → final_answer;  3 FAILs → END with grounded=false
+9. Write to Redis semantic cache (only grounded answers with sources)
+10. Return answer + citations + grounded/route/cached (SSE with progress events, or JSON)
 ```
 
 **Idempotent ingestion:** Each filing is processed at most once. The accession
@@ -112,6 +117,7 @@ sequenceDiagram
     RET-->>G: top-5 chunks + citations
     G->>LLM: research draft synthesis
     LLM-->>G: draft_answer
+    G->>G: enrich — analyst / FinBERT / Prophet (by intent)
     G->>LLM: synthesise node — merge all outputs
     LLM-->>G: final draft
     loop critic loop (≤ 3)
@@ -158,4 +164,4 @@ readers understand the scope of what was shipped.
 | Model loading window at startup | The API is not ready to serve requests for ~15–30 s after container start while models load. The healthcheck `start_period: 30s` accounts for this. |
 | 2 of 10 tickers indexed | AAPL and MSFT only (~3,400 chunks). CPU embedding throughput made full ingestion impractical in Phase 1. See ADR-004. |
 | Eval harness not run live | RAGAS + LLM-judge harness is built and tested in unit tests; a live evaluation run with published scores is deferred to Phase 2. |
-| Analyst/sentiment/forecast agents | These nodes run in the graph but return empty results for most queries in Phase 1, as the structured financial data and news ingestion pipelines are not seeded. |
+| Forecast history | The Prophet service uses a built-in annual revenue table for AAPL, MSFT and GOOGL only; other tickers get no forecast until revenue is parsed from filings (Phase 2). |

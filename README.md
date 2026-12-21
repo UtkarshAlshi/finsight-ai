@@ -14,23 +14,27 @@ observable, evaluable system — not a polished product.
 **Phase 1 complete** — 2026-05-31. See [ROADMAP.md](ROADMAP.md) for what's next.
 
 ### Working
-- 6-service docker-compose stack (Postgres/pgvector, Qdrant, Redis, Redpanda, API, ML)
-- SEC EDGAR ingestion pipeline with idempotent upsert
-- Hybrid retrieval: BM25 (Postgres tsvector) + dense (Qdrant) → RRF → cross-encoder rerank
-- Multi-agent LangGraph graph: router → parallel agents → synthesise → critic (loop ≤ 3)
-- RAGAS + LLM-judge evaluation harness (built; not yet run against live system)
-- Observability: structured logging, OTel tracing, Prometheus metrics, cloud Langfuse
-
-### Partial
-- Single-query demo works end-to-end for AAPL/MSFT queries (~60 s on CPU inside Docker);
-  LLM synthesis confirmed working via Groq (free tier) or OpenAI
-- Analyst, sentiment, and forecasting agent nodes exist but are not exercised in the
-  seed dataset — Phase 1 only validates the research + critic path
+- 7-service docker-compose stack (Postgres, Qdrant, Redis, Redpanda, API, ML, web UI)
+- SEC EDGAR ingestion pipeline with idempotent upsert — via CLI, `POST /admin/ingest`, or Airflow
+- Alembic migrations (`make migrate`)
+- Hybrid retrieval: BM25 (Postgres tsvector, OR-semantics) + dense (Qdrant) → RRF → cross-encoder
+  rerank; each leg degrades independently if its store is down
+- Multi-agent LangGraph graph: router → research → intent-selected agents (analyst / FinBERT
+  sentiment / Prophet forecast, in parallel) → synthesise → critic (feedback loop ≤ 3)
+- SSE streaming with live pipeline progress, citations and a groundedness flag
+- Redis token-bucket rate limiting and a semantic cache partitioned by company + period
+  (both fail open when Redis is down); circuit breakers on LLM and ML calls
+- Next.js chat UI (progress, sources, verified/cached badges)
+- RAGAS + LLM-judge evaluation harness, provider-aware (works on Groq's free tier)
+- Observability: structured logging, OTel tracing, Prometheus metrics, cloud Langfuse,
+  `/ready` dependency checks
 
 ### Deferred
 - Full 10-ticker ingestion (blocked on CPU embedding throughput inside Docker)
-- Live evaluation run with published RAGAS scores
-- Web UI, rate-limit dashboard, cost metrics
+- Published RAGAS scores from a live evaluation run (`make eval` is ready; needs an ingested stack)
+- Conversation memory across turns (`session_id` is accepted but not yet used)
+
+See [CHANGELOG.md](CHANGELOG.md) for the bug-fix and hardening pass in 0.2.0.
 
 ---
 
@@ -64,10 +68,13 @@ make migrate
 # 4. Seed AAPL + MSFT (10–20 min on CPU; uses MPS automatically if on Apple Silicon host)
 make ingest
 
-# 5. Query
+# 5. Query (or open the web UI at http://localhost:3000)
 curl -X POST http://localhost:8000/api/v1/query \
   -H "Content-Type: application/json" \
-  -d '{"question": "What were Apple's main revenue drivers in fiscal 2023?", "stream": false}'
+  -d '{"question": "What were Apple'\''s main revenue drivers in fiscal 2025?", "stream": false}'
+
+# 6. Check every dependency is reachable
+make ready
 ```
 
 See [docs/runbooks/local-setup.md](docs/runbooks/local-setup.md) for a full walkthrough
@@ -83,25 +90,28 @@ including prerequisites, expected timings, and troubleshooting.
 flowchart TD
     Client["Client (HTTP / SSE)"]
     API["FastAPI API\n(port 8000)"]
-    LG["LangGraph Orchestrator\nrouter → agents → synthesise → critic"]
+    LG["LangGraph Orchestrator\nrouter → research → agents → synthesise → critic"]
+    WEB["Next.js UI\n(port 3000)"]
     RET["Hybrid Retriever\nBM25 + dense → RRF → rerank"]
     PG["Postgres 16\n(pgvector, BM25)"]
     QD["Qdrant 1.12\n(dense vectors)"]
     ML["ML Service\n(FinBERT, Prophet)"]
-    Redis["Redis 7\n(semantic cache)"]
-    OAPI["OpenAI API\n(primary LLM)"]
+    Redis["Redis 7\n(semantic cache, rate limits)"]
+    OAPI["Groq / OpenAI API\n(primary LLM)"]
     ANT["Anthropic API\n(optional fallback)"]
     LF["Langfuse Cloud\n(trace observability)"]
     SEC["SEC EDGAR\n(public filings)"]
     RP["Redpanda\n(Kafka-compat event bus)"]
 
+    Client --> WEB
+    WEB -->|/api/v1/query SSE| API
     Client -->|POST /query| API
     API --> LG
     LG --> RET
     RET --> PG
     RET --> QD
     LG --> ML
-    LG --> Redis
+    API --> Redis
     LG -->|synthesis| OAPI
     LG -.->|fallback| ANT
     API -->|traces| LF
@@ -121,8 +131,8 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for component breakdown and sequence diag
 
 ## What This Project Demonstrates
 
-- **Multi-agent orchestration** via LangGraph with explicit state, conditional loops, and
-  parallel agent execution
+- **Multi-agent orchestration** via LangGraph with explicit state, reducers, intent-based
+  routing, a critic feedback loop, and parallel agent execution
 - **Hybrid RAG** combining lexical (BM25/tsvector) and semantic (dense vectors) retrieval,
   fused with Reciprocal Rank Fusion and cross-encoder reranking
 - **Tiered LLM routing** — cheap model for classification, premium model for synthesis
@@ -185,16 +195,21 @@ See [ADR-004](docs/adr/ADR-004-scope-reduction-two-tickers.md).
 ```
 finsight-ai/
 ├── src/finsight/      # application source
-│   ├── agents/        # LangGraph nodes and state
+│   ├── agents/        # LangGraph nodes, state, ticker extraction, ML client
 │   ├── api/           # FastAPI app, routes, middleware
-│   ├── ingestion/     # SEC EDGAR fetcher
+│   ├── db.py          # shared async engine + schema
+│   ├── eval/          # RAGAS runner, LLM judge, dataset
+│   ├── ingestion/     # SEC EDGAR fetcher + end-to-end ingest pipeline
 │   ├── llm/           # LLM client, router, cache, guardrails
 │   ├── ml/            # FinBERT, Prophet, anomaly services
 │   ├── obs/           # logging, tracing, metrics
 │   └── rag/           # chunker, ingest, retriever, stores
+├── migrations/        # Alembic migrations
+├── web/               # Next.js chat UI
+├── airflow/           # daily ingestion DAG
 ├── scripts/           # seed_qdrant.py, run_eval.py
 ├── tests/             # unit + integration + eval
-├── deploy/            # Dockerfiles, k8s manifests
+├── deploy/            # Dockerfiles (api, ml, web), k8s notes
 ├── docs/
 │   ├── adr/           # Architecture Decision Records
 │   └── runbooks/      # operational guides
